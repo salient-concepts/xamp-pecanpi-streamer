@@ -1,0 +1,25 @@
+[Unit]
+Description=PecanPi Streamer Framebuffer Visualizer
+After=mpd.service network.target
+Wants=mpd.service
+ConditionPathExists=/dev/fb0
+
+[Service]
+Type=simple
+User=pi
+Group=video
+SupplementaryGroups=audio
+ExecStartPre=/bin/sh -c "chvt 1 || true; setterm --cursor off --blank 0 --powersave off > /dev/tty1 || true; clear > /dev/tty1 || true"
+ExecStart=/usr/local/bin/pecanpi_visualizer
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+TTYPath=/dev/tty1
+TTYReset=no
+TTYVHangup=no
+Restart=on-failure
+RestartSec=3
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

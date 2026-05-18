@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="" xml:lang="">
+<head>
+  <meta charset="utf-8" />
+  <meta name="generator" content="pandoc" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
+  <title>xAMP Audio Streamer</title>
+  <style>
+    code{white-space: pre-wrap;}
+    span.smallcaps{font-variant: small-caps;}
+    div.columns{display: flex; gap: min(4vw, 1.5em);}
+    div.column{flex: auto; overflow-x: auto;}
+    div.hanging-indent{margin-left: 1.5em; text-indent: -1.5em;}
+    /* The extra [class] is a hack that increases specificity enough to
+       override a similar rule in reveal.js */
+    ul.task-list[class]{list-style: none;}
+    ul.task-list li input[type="checkbox"] {
+      font-size: inherit;
+      width: 0.8em;
+      margin: 0 0.8em 0.2em -1.6em;
+      vertical-align: middle;
+    }
+    .display.math{display: block; text-align: center; margin: 0.5rem auto;}
+  </style>
+  <link rel="stylesheet" href="getting_started.css" />
+</head>
+<body>
+<header id="title-block-header">
+<h1 class="title">xAMP Audio Streamer</h1>
+</header>
+<h1 id="xamp-audio-streamer">xAMP Audio Streamer</h1>
+<h2 id="quick-start-guide">Quick Start Guide</h2>
+<p><em>running on Orchard Audio PecanPi Streamer Ultra</em></p>
+<hr />
+<blockquote>
+<p><strong>Note:</strong> xAMP is custom software built specifically for
+this unit. Keep it as long as you like, or switch to one of the
+alternatives (Volumio, Moode, Roon, LMS, HQPlayer) in the
+<strong>ABOUT</strong> tab. Your choice.</p>
+</blockquote>
+<h3 id="connect">1 — Connect</h3>
+<ul>
+<li><strong>Speakers or amplifier</strong> to the rear analog outputs —
+<strong>XLR balanced</strong> or <strong>RCA single-ended</strong></li>
+<li><strong>Ethernet</strong> to the rear RJ-45 port —
+<em>recommended</em> for AirPlay 2 stability and bit-perfect FLAC, or
+use Wi-Fi (next step)</li>
+<li><strong>Power adapter</strong> — the 5″ touchscreen boots in about
+60–90 seconds</li>
+</ul>
+<h3 id="wi-fi-setup-skip-if-youre-using-ethernet">2 — Wi-Fi setup (skip
+if you’re using ethernet)</h3>
+<p>The touchscreen will show <strong>WIFI SETUP NEEDED</strong> with a
+hotspot name.</p>
+<ol type="1">
+<li>On your phone, enable <strong>airplane mode</strong>, then turn
+<strong>Wi-Fi back on</strong> (this prevents phone OS quirks during
+setup)</li>
+<li>Join the network shown on the touchscreen:
+<code>PecanPi-Streamer-Setup-XXX</code> (no password)</li>
+<li>The captive portal opens automatically — if not, open
+<code>http://10.41.0.1</code> in any browser</li>
+<li><strong>Pick your 2.4 GHz home Wi-Fi</strong> <em>(this streamer is
+2.4 GHz only — if your router broadcasts one SSID for both bands, that
+works too)</em></li>
+<li>Enter your Wi-Fi password and submit. Your phone reconnects to your
+home Wi-Fi automatically.</li>
+</ol>
+<h3 id="reach-the-web-ui">3 — Reach the web UI</h3>
+<p>Look at the touchscreen — it now shows your streamer’s <strong>IP
+address</strong>.</p>
+<p>Open <strong><code>http://[that-ip]:8081</code></strong> in any
+browser on the same network (phone, laptop, tablet).</p>
+<h3 id="using-the-web-ui">4 — Using the web UI</h3>
+<p>Three tabs at the top:</p>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<tbody>
+<tr>
+<td><strong>PLAYER</strong></td>
+<td>Now-playing card, twin McIntosh-blue VU meters, 32-band spectrum,
+transport controls, volume</td>
+</tr>
+<tr>
+<td><strong>STATIONS</strong></td>
+<td>50,000+ internet radio — sub-tabs for Featured (curated audiophile),
+Genre, Country, Hi-Res, Popular, Favorites. Tap a station to play. Tap
+<strong>★</strong> to save a favorite.</td>
+</tr>
+<tr>
+<td><strong>ABOUT</strong></td>
+<td>Theme picker (5 looks: Synthwave, Vintage Hi-Fi, McIntosh Blue,
+Aurora, Tron), hardware specs, alternative software guide</td>
+</tr>
+</tbody>
+</table>
+<p><strong>AirPlay 2</strong> — your iPhone, iPad, or Mac sees the unit
+as <strong>xAMP</strong> in any AirPlay picker. <strong>Hi-res demo
+tones</strong> are preloaded in the local library (24-bit / 96 kHz and
+192 kHz reference tracks). <strong>Power-user UI</strong> at
+<code>http://[ip]:8080</code> (myMPD, optional).</p>
+<h3 id="advanced">5 — Advanced</h3>
+<ul>
+<li><strong>SSH:</strong> <code>pi@[ip]</code>   password
+<code>raspberry</code> <em>(change with <code>passwd</code> after first
+login)</em></li>
+<li><strong>Factory reset:</strong> re-flash the original SD card image
+(kept by seller — message via eBay)</li>
+<li><strong>Switch OS:</strong> see the <em>Alternative Software</em>
+card in the ABOUT tab</li>
+</ul>
+<hr />
+<p><strong>xAMP Audio Streamer</strong> · Salient Concepts · sold as-is
+· questions via eBay message</p>
+</body>
+</html>

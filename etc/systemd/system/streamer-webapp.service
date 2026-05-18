@@ -1,0 +1,15 @@
+[Unit]
+Description=xAMP Audio Streamer Web App
+After=mpd.service network.target
+Wants=mpd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/streamer-webapp/server.py
+Restart=on-failure
+RestartSec=3
+User=pi
+Group=audio
+
+[Install]
+WantedBy=multi-user.target

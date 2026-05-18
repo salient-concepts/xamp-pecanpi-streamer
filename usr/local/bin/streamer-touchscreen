@@ -1,0 +1,714 @@
+#!/usr/bin/env python3
+"""
+Streamer — Pygame Touchscreen Visualizer (display-only)
+=======================================================
+Fullscreen immersive audio visualizer for the streamer's DSI panel (800×480).
+- Native SDL2 / KMSDRM rendering (no browser, no X)
+- Reads PCM from MPD's FIFO → FFT spectrum
+- Polls MPD state for now-playing display
+- Display-only: control happens via phone browser (xAMP web app on :8081)
+
+Layout:
+  ┌─────────────────────────────────────────────┐
+  │  Track Title          [24/96 · FLAC]       │ ← slim NP strip 60 px
+  │  Artist · Album                            │
+  ├─────────────────────────────────────────────┤
+  │                                            │
+  │   ║║║│║║│║║│║║║│║║║│║│║║│║║│║║│║│║║│║   │
+  │   ║║║│║║│║║│║║║│║║║│║│║║│║║│║║│║│║║│║   │ ← hero spectrum 280 px
+  │   ║║║│║║│║║│║║║│║║║│║│║║│║║│║║│║│║║│║   │
+  │   ────────────────────────────────────    │ ← mirror reflection
+  │   ║║║│║║│║║│║║║│║║║│║│║║│║║│║║│║│║║│║   │
+  └─────────────────────────────────────────────┘
+
+Brand text from /etc/streamer/brand.conf — white-label ready.
+"""
+
+import os
+import sys
+import json
+import math
+import socket
+import subprocess
+import time
+import errno
+import threading
+import colorsys
+from pathlib import Path
+
+os.environ.setdefault("SDL_VIDEODRIVER", "kmsdrm")
+os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
+
+import numpy as np
+import pygame
+from mpd import MPDClient
+
+# ─── Config ───────────────────────────────────────────────────────────────────
+FIFO_PATH    = "/tmp/mpd.fifo"
+BRAND_FILE   = "/etc/streamer/brand.conf"
+WIDTH        = 800
+HEIGHT       = 480
+SAMPLE_RATE  = 44100
+CHANNELS     = 2
+FFT_SIZE     = 2048
+NUM_BARS     = 64
+TARGET_FPS   = 30
+MPD_HOST     = "127.0.0.1"
+MPD_PORT     = 6600
+
+DEFAULT_BRAND = {
+    "sw_name":     "xAMP",
+    "sw_subtitle": "AUDIO STREAMER",
+    "sw_tagline":  "Bit-Perfect Hi-Fi",
+}
+
+THEME_FILE = "/etc/streamer/theme.conf"
+
+THEMES = {
+    "synthwave": {
+        "bg_deep":  (8,  5,  26),  "bg_mid":  (24, 8,  46),  "bg_card": (26, 18, 48),
+        "accent":   (255, 78, 205), "accent_2": (78, 220, 255),
+        "ivory":    (245, 232, 208),"ivory_2":  (216, 208, 232),
+        "dim":      (160, 140, 180),"faint":    (90, 70, 110),
+        "spec_top": (255, 231, 107),"spec_mid": (255, 78, 205),"spec_bot": (90, 42, 140),
+    },
+    "vintage": {
+        "bg_deep":  (12, 8, 5),     "bg_mid":  (22, 17, 10),  "bg_card": (28, 22, 17),
+        "accent":   (212, 168, 80), "accent_2": (232, 180, 84),
+        "ivory":    (245, 232, 208),"ivory_2":  (232, 220, 192),
+        "dim":      (152, 133, 112),"faint":    (90, 80, 69),
+        "spec_top": (255, 217, 107),"spec_mid": (212, 168, 80),"spec_bot": (90, 58, 24),
+    },
+    "mcintosh": {
+        "bg_deep":  (4, 6, 20),     "bg_mid":  (10, 16, 40),  "bg_card": (16, 26, 53),
+        "accent":   (74, 125, 200), "accent_2": (146, 200, 255),
+        "ivory":    (245, 236, 208),"ivory_2":  (221, 224, 236),
+        "dim":      (125, 138, 170),"faint":    (74, 83, 106),
+        "spec_top": (207, 230, 255),"spec_mid": (74, 125, 200),"spec_bot": (21, 42, 85),
+    },
+    "aurora": {
+        "bg_deep":  (2, 6, 10),     "bg_mid":  (3, 20, 32),   "bg_card": (8, 32, 48),
+        "accent":   (58, 235, 177), "accent_2": (154, 78, 216),
+        "ivory":    (240, 255, 245),"ivory_2":  (207, 234, 229),
+        "dim":      (106, 152, 144),"faint":    (58, 86, 80),
+        "spec_top": (168, 255, 200),"spec_mid": (58, 235, 177),"spec_bot": (10, 58, 74),
+    },
+    "tron": {
+        "bg_deep":  (0, 0, 0),       "bg_mid":  (2, 8, 18),    "bg_card": (8, 18, 30),
+        "accent":   (0, 216, 255),   "accent_2": (255, 255, 255),
+        "ivory":    (255, 255, 255), "ivory_2":  (207, 232, 240),
+        "dim":      (90, 128, 144),  "faint":    (42, 64, 80),
+        "spec_top": (255, 255, 255), "spec_mid": (0, 216, 255), "spec_bot": (0, 56, 72),
+    },
+}
+DEFAULT_THEME_NAME = "synthwave"
+
+
+def load_brand():
+    merged = dict(DEFAULT_BRAND)
+    try:
+        with open(BRAND_FILE) as f:
+            data = json.load(f)
+        for k, v in data.items():
+            if isinstance(v, str):
+                merged[k] = v
+    except (FileNotFoundError, json.JSONDecodeError):
+        pass
+    return merged
+
+
+def load_theme_name():
+    try:
+        with open(THEME_FILE) as f:
+            data = json.load(f)
+        name = data.get("name")
+        if name in THEMES:
+            return name
+    except (FileNotFoundError, json.JSONDecodeError):
+        pass
+    return DEFAULT_THEME_NAME
+
+
+# ─── Theme colours (loaded from /etc/streamer/theme.conf, hot-reloaded) ─────
+# These are global mutables refreshed by reload_theme(). Always read at draw
+# time so changes apply on the next frame.
+_active_theme_name = None
+_theme = THEMES[DEFAULT_THEME_NAME]
+
+def reload_theme():
+    """Re-read the active theme from disk. Returns True if it changed."""
+    global _active_theme_name, _theme
+    name = load_theme_name()
+    if name != _active_theme_name:
+        _active_theme_name = name
+        _theme = THEMES[name]
+        return True
+    return False
+
+reload_theme()
+
+# Hi-res gold is theme-independent — it's the universal "this is hi-res" indicator
+HIRES_GOLD = (255, 217, 112)
+
+# Bar colours come from the active theme (spec_top / spec_mid / spec_bot).
+# All bars share the same gradient — clean, theme-coherent, easy to swap.
+
+# ─── Logarithmic frequency bands + pink-noise tilt ───────────────────────────
+BAND_EDGES   = np.logspace(np.log10(40), np.log10(17000), NUM_BARS + 1)
+BAND_CENTERS = np.sqrt(BAND_EDGES[:-1] * BAND_EDGES[1:])
+PINK_TILT    = np.sqrt(BAND_CENTERS / 200.0).astype(np.float32)
+
+
+# ─── Shared state ─────────────────────────────────────────────────────────────
+class State:
+    def __init__(self):
+        self.lock        = threading.Lock()
+        self.spectrum    = np.zeros(NUM_BARS, dtype=np.float32)
+        self.peaks       = np.zeros(NUM_BARS, dtype=np.float32)
+        self.peak_t      = np.zeros(NUM_BARS, dtype=np.float64)
+        self.bass        = 0.0
+        self.last_audio_t = 0.0   # last time we got real audio data
+        self.now = {
+            "playing":  False,
+            "title":    "",
+            "artist":   "",
+            "album":    "",
+            "elapsed":  0.0,
+            "duration": 0.0,
+            "format":   "",
+        }
+
+state = State()
+
+
+# ─── FIFO reader thread ───────────────────────────────────────────────────────
+def fifo_reader():
+    bytes_per_frame = CHANNELS * 2
+    bytes_needed    = FFT_SIZE * bytes_per_frame
+    pcm_buf         = bytearray()
+    fd              = None
+
+    while True:
+        if fd is None:
+            try:
+                fd = os.open(FIFO_PATH, os.O_RDONLY | os.O_NONBLOCK)
+            except FileNotFoundError:
+                time.sleep(1.0)
+                continue
+
+        try:
+            chunk = os.read(fd, 16384)
+        except BlockingIOError:
+            chunk = b""
+        except OSError:
+            try: os.close(fd)
+            except: pass
+            fd = None
+            time.sleep(0.5)
+            continue
+
+        if chunk:
+            pcm_buf += chunk
+            if len(pcm_buf) > bytes_needed * 2:
+                pcm_buf = pcm_buf[-bytes_needed * 2:]
+
+        if len(pcm_buf) >= bytes_needed:
+            tail = bytes(pcm_buf[-bytes_needed:])
+            samples = np.frombuffer(tail, dtype=np.int16).astype(np.float32) / 32768.0
+            mono = (samples[0::2] + samples[1::2]) * 0.5
+            window = np.hanning(len(mono))
+            spec = np.abs(np.fft.rfft(mono * window))
+            freqs = np.fft.rfftfreq(len(mono), 1.0 / SAMPLE_RATE)
+
+            bands = np.zeros(NUM_BARS, dtype=np.float32)
+            for i in range(NUM_BARS):
+                lo, hi = BAND_EDGES[i], BAND_EDGES[i + 1]
+                m = (freqs >= lo) & (freqs < hi)
+                if m.any():
+                    bands[i] = spec[m].mean()
+                else:
+                    center = (lo + hi) * 0.5
+                    nearest = int(np.argmin(np.abs(freqs - center)))
+                    bands[i] = spec[nearest]
+            bands *= PINK_TILT
+            # log1p compression tuned to actual FFT magnitude range.
+            # Typical music: bands sit at 30-70%, peaks reach 80-100%.
+            bands = np.log1p(bands * 4.0) / 6.0
+            bands = np.clip(bands, 0.0, 1.0)
+
+            now_t = time.time()
+            with state.lock:
+                state.last_audio_t = now_t
+                rising = bands > state.spectrum
+                state.spectrum = np.where(
+                    rising,
+                    state.spectrum * 0.25 + bands * 0.75,
+                    state.spectrum * 0.82 + bands * 0.18,
+                )
+                higher = bands > state.peaks
+                state.peaks = np.where(higher, bands, state.peaks)
+                state.peak_t = np.where(higher, now_t, state.peak_t)
+                stale = (now_t - state.peak_t) > 0.6
+                state.peaks = np.where(stale, np.maximum(0.0, state.peaks - 0.014), state.peaks)
+                # Bass = avg of first 6 bars
+                state.bass = max(state.bass * 0.85, float(state.spectrum[:6].mean()))
+        else:
+            with state.lock:
+                state.spectrum *= 0.92
+                state.peaks    = np.maximum(0.0, state.peaks - 0.014)
+                state.bass    *= 0.85
+
+        time.sleep(1.0 / 60)
+
+
+# ─── MPD state poller thread ──────────────────────────────────────────────────
+def mpd_poller():
+    while True:
+        try:
+            c = MPDClient()
+            c.timeout = 3
+            c.connect(MPD_HOST, MPD_PORT)
+            while True:
+                status = c.status()
+                song   = c.currentsong()
+                with state.lock:
+                    state.now["playing"]  = status.get("state") == "play"
+                    state.now["title"]    = song.get("title", song.get("name", "")) or ""
+                    state.now["artist"]   = song.get("artist", "") or ""
+                    state.now["album"]    = song.get("album", "") or ""
+                    state.now["elapsed"]  = float(status.get("elapsed", 0) or 0)
+                    state.now["duration"] = float(status.get("duration", 0) or 0)
+                    state.now["format"]   = status.get("audio", "") or ""
+                time.sleep(0.8)
+        except Exception:
+            with state.lock:
+                state.now["playing"] = False
+            time.sleep(2.0)
+        finally:
+            try: c.close()
+            except: pass
+
+
+# ─── Network state (cached) ──────────────────────────────────────────────────
+# Discovers per-interface IPs and the active wlan0 connection name (= AP SSID
+# in Comitup hotspot mode, or the joined network's SSID in client mode).
+# Mode is derived from wlan0's IP: Comitup uses 10.41.0.1 as the AP gateway,
+# so wifi_ip == "10.41.0.1" means we are in first-power-on setup mode.
+_net_state = {
+    "mode":    "unknown",    # "hotspot" | "connected" | "disconnected"
+    "ssid":    "",           # active wlan0 connection name
+    "eth_ip":  "",
+    "wifi_ip": "",
+    "t":       0.0,
+}
+_NET_CACHE_SEC = 3   # short cache so post-boot Comitup transitions reflect quickly
+
+def _run_quiet(args, timeout=2):
+    try:
+        return subprocess.run(
+            args, capture_output=True, text=True, timeout=timeout
+        ).stdout
+    except Exception:
+        return ""
+
+def get_network_state():
+    if time.time() - _net_state["t"] < _NET_CACHE_SEC:
+        return _net_state
+    eth_ip = wifi_ip = ssid = ""
+    # Per-interface IPv4 addresses
+    for line in _run_quiet(["ip", "-br", "-4", "addr", "show"]).splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            name, addr = parts[0], parts[2]
+            ip = addr.split("/")[0]
+            if name == "eth0":
+                eth_ip = ip
+            elif name == "wlan0":
+                wifi_ip = ip
+    # Active wlan0 connection name (= SSID in either AP or client mode)
+    for line in _run_quiet(["nmcli", "-t", "-f", "device,connection", "device"]).splitlines():
+        if line.startswith("wlan0:"):
+            ssid = line.split(":", 1)[1].strip()
+            break
+    # Mode classification.
+    # Comitup AP on 10.41.0.1 is only the "buyer needs to onboard wifi" story
+    # if ethernet isn't already providing a working web-UI path. With ethernet
+    # up the buyer doesn't need WiFi to reach the app, so show normal mode
+    # (with the eth IP) instead of the setup prompt.
+    if wifi_ip == "10.41.0.1" and not eth_ip:
+        mode = "hotspot"
+    elif wifi_ip or eth_ip:
+        mode = "connected"
+    else:
+        mode = "disconnected"
+    _net_state.update(
+        mode=mode, ssid=ssid, eth_ip=eth_ip, wifi_ip=wifi_ip, t=time.time(),
+    )
+    return _net_state
+
+
+# ─── Helpers ──────────────────────────────────────────────────────────────────
+def fmt_time(s):
+    s = int(max(0, s or 0))
+    return f"{s // 60}:{s % 60:02d}"
+
+def parse_format(fmt):
+    if not fmt: return None
+    p = fmt.split(":")
+    if len(p) < 3: return None
+    try:    return int(p[0]) // 1000, int(p[1])
+    except: return None
+
+def truncate(text, font, max_w):
+    if font.size(text)[0] <= max_w:
+        return text
+    while text and font.size(text + "…")[0] > max_w:
+        text = text[:-1]
+    return text + "…"
+
+
+# ─── Main loop ────────────────────────────────────────────────────────────────
+def main():
+    print("[ts] init pygame", flush=True)
+    pygame.init()
+    pygame.mouse.set_visible(False)
+    print("[ts] set_mode FULLSCREEN", flush=True)
+    screen = pygame.display.set_mode((WIDTH, HEIGHT), pygame.FULLSCREEN)
+    print(f"[ts] surface={screen} size={screen.get_size()}", flush=True)
+    pygame.display.set_caption("Streamer")
+
+    clock = pygame.time.Clock()
+    brand = load_brand()
+    print("[ts] brand loaded:", brand.get("sw_name"), flush=True)
+
+    def font(size, bold=False):
+        try:
+            path = "/usr/share/fonts/truetype/dejavu/" + ("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf")
+            return pygame.font.Font(path, size)
+        except:
+            return pygame.font.SysFont(None, size)
+
+    f_title  = font(22, bold=True)
+    f_meta   = font(14)
+    f_time   = font(12)
+    f_badge  = font(11, bold=True)
+    f_brand  = font(16, bold=True)
+
+    # Idle-screen fonts (much larger)
+    f_idle_brand = font(72, bold=True)
+    f_idle_sub   = font(20, bold=True)
+    f_idle_clock = font(110, bold=True)
+    f_idle_date  = font(20)
+    f_idle_info  = font(20)   # buyer needs to read this from arm's length
+
+    # Monospace for dual-interface IP lines so labels + URLs visually align
+    def font_mono(size):
+        try:
+            return pygame.font.Font(
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", size)
+        except:
+            return pygame.font.SysFont(None, size)
+    f_idle_info_mono = font_mono(18)
+
+    # Setup-mode fonts (first power-on, Comitup hotspot active)
+    f_idle_setup_hdr  = font(24, bold=True)
+    f_idle_setup_lbl  = font(16)
+    f_idle_setup_ssid = font(28, bold=True)
+    f_idle_setup_note = font(14)
+
+    threading.Thread(target=fifo_reader, daemon=True).start()
+    threading.Thread(target=mpd_poller,  daemon=True).start()
+
+    # Background gradient is rebuilt whenever the theme changes
+    bg_grad = None
+    cached_theme_name = None
+
+    def rebuild_bg():
+        bg_deep = _theme["bg_deep"]
+        bg_mid  = _theme["bg_mid"]
+        surf = pygame.Surface((WIDTH, HEIGHT))
+        for y in range(HEIGHT):
+            t = y / HEIGHT
+            k = (1 - abs(t - 0.5) * 2)
+            r = int(bg_deep[0] + (bg_mid[0] - bg_deep[0]) * k)
+            g = int(bg_deep[1] + (bg_mid[1] - bg_deep[1]) * k)
+            b = int(bg_deep[2] + (bg_mid[2] - bg_deep[2]) * k)
+            pygame.draw.line(surf, (r, g, b), (0, y), (WIDTH, y))
+        return surf
+    bg_grad = rebuild_bg()
+    cached_theme_name = _active_theme_name
+
+    # Layout regions — leave generous breathing room above and below the
+    # spectrum so it looks framed, not crammed.
+    NP_HEIGHT     = 92
+    SPEC_PADDING_TOP    = 60   # space between NP strip and spectrum top
+    SPEC_PADDING_BOTTOM = 40   # space below mirror reflection
+    SPEC_TOP      = NP_HEIGHT + SPEC_PADDING_TOP
+    SPEC_AVAIL    = HEIGHT - SPEC_TOP - SPEC_PADDING_BOTTOM
+    SPEC_MAIN_H   = int(SPEC_AVAIL * 0.70)
+    SPEC_MIRROR_H = SPEC_AVAIL - SPEC_MAIN_H - 6
+    SPEC_BASELINE = SPEC_TOP + SPEC_MAIN_H
+
+    # Bar layout
+    margin = 18
+    avail = WIDTH - margin * 2
+    bar_w = max(2, (avail - (NUM_BARS - 1) * 3) // NUM_BARS)
+    gap   = 3
+    bar_xs = [margin + i * (bar_w + gap) for i in range(NUM_BARS)]
+
+    # Force initial bright frame so we know we got the screen
+    screen.fill((40, 16, 60))
+    pygame.display.flip()
+    time.sleep(0.4)
+
+    # ── Idle screen renderer ─────────────────────────────────────────────────
+    def draw_idle(frame_count):
+        accent   = _theme["accent"]
+        accent_2 = _theme["accent_2"]
+        ivory    = _theme["ivory"]
+        ivory_2  = _theme["ivory_2"]
+        dim      = _theme["dim"]
+
+        # Slow animated decorative sine wave
+        wave_y = HEIGHT // 2 + 10
+        points = []
+        for x in range(0, WIDTH + 1, 3):
+            phase1 = (frame_count / 35.0) + (x / 100.0)
+            phase2 = (frame_count / 23.0) + (x / 60.0)
+            y = wave_y + math.sin(phase1) * 32 + math.sin(phase2) * 14
+            points.append((x, int(y)))
+        if len(points) >= 2:
+            glow_surf = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+            pygame.draw.lines(glow_surf, (*accent, 70), False, points, 6)
+            screen.blit(glow_surf, (0, 0))
+            pygame.draw.lines(screen, accent, False, points, 2)
+
+        cx = WIDTH // 2
+
+        # Brand wordmark (huge, glowing accent)
+        brand_text = brand.get("sw_name", "Streamer")
+        brand_surf = f_idle_brand.render(brand_text, True, accent)
+        glow_alpha = int(80 + 40 * math.sin(frame_count / 25.0))
+        glow_surf  = f_idle_brand.render(brand_text, True, accent)
+        glow_surf.set_alpha(glow_alpha)
+        screen.blit(glow_surf, (cx - glow_surf.get_width() // 2 - 1, 78))
+        screen.blit(glow_surf, (cx - glow_surf.get_width() // 2 + 1, 78))
+        screen.blit(brand_surf, (cx - brand_surf.get_width() // 2, 78))
+
+        sub_text = brand.get("sw_subtitle", "")
+        if sub_text:
+            sub_surf = f_idle_sub.render(sub_text, True, accent_2)
+            screen.blit(sub_surf, (cx - sub_surf.get_width() // 2, 168))
+
+        # Clock (huge ivory, 12-hour with AM/PM)
+        now_t = time.localtime()
+        clock_text = time.strftime("%-I:%M", now_t)
+        ampm_text  = time.strftime("%p", now_t)
+        clock_surf = f_idle_clock.render(clock_text, True, ivory)
+        ampm_surf  = f_idle_sub.render(ampm_text, True, accent_2)
+        total_w = clock_surf.get_width() + 12 + ampm_surf.get_width()
+        clock_x = cx - total_w // 2
+        screen.blit(clock_surf, (clock_x, 230))
+        screen.blit(ampm_surf,
+                    (clock_x + clock_surf.get_width() + 12,
+                     230 + clock_surf.get_height() - ampm_surf.get_height() - 18))
+
+        # ── Bottom area: setup instructions OR date+IP ───────────────────────
+        net = get_network_state()
+        if net["mode"] == "hotspot":
+            # First-power-on: Comitup AP active, buyer needs to onboard wifi
+            ssid     = net["ssid"] or "PecanPi-Streamer-Setup"
+            hdr      = f_idle_setup_hdr.render("WIFI SETUP NEEDED", True, accent)
+            lbl      = f_idle_setup_lbl.render("Connect your phone to:", True, dim)
+            ssidsurf = f_idle_setup_ssid.render(ssid, True, ivory)
+            note     = f_idle_setup_note.render(
+                "or open http://10.41.0.1 in a browser", True, dim)
+            screen.blit(hdr,      (cx - hdr.get_width()      // 2, 358))
+            screen.blit(lbl,      (cx - lbl.get_width()      // 2, 393))
+            screen.blit(ssidsurf, (cx - ssidsurf.get_width() // 2, 415))
+            screen.blit(note,     (cx - note.get_width()     // 2, 455))
+        else:
+            # Normal idle: date + IP(s) for any device on the buyer's network.
+            # Dual-homed → show both labeled (wifi + ethernet). Solo → single line.
+            date_text = time.strftime("%A · %B %-d", now_t)
+            date_surf = f_idle_date.render(date_text, True, dim)
+            screen.blit(date_surf, (cx - date_surf.get_width() // 2, 360))
+
+            wifi = net["wifi_ip"]
+            eth  = net["eth_ip"]
+            if wifi and eth and wifi != eth:
+                # Both interfaces have distinct IPs — show both, labeled.
+                # Monospace + matched-width labels keeps URLs vertically aligned.
+                line1 = f_idle_info_mono.render(
+                    f"wifi:      http://{wifi}:8081", True, ivory_2)
+                line2 = f_idle_info_mono.render(
+                    f"ethernet:  http://{eth}:8081", True, ivory_2)
+                # Use the wider line as the anchor so both lines share a left edge
+                anchor_x = cx - max(line1.get_width(), line2.get_width()) // 2
+                screen.blit(line1, (anchor_x, 410))
+                screen.blit(line2, (anchor_x, 440))
+            elif wifi or eth:
+                primary = wifi or eth
+                line = f_idle_info.render(
+                    f"open  http://{primary}:8081  in any browser", True, ivory_2)
+                screen.blit(line, (cx - line.get_width() // 2, 432))
+            else:
+                msg = f_idle_info.render(
+                    "waiting for network", True, ivory_2)
+                screen.blit(msg, (cx - msg.get_width() // 2, 432))
+
+    # Frame counter for animations
+    frame_count = 0
+
+    theme_check_counter = 0
+
+    running = True
+    while running:
+        # Hot-reload theme every ~2 s (60 frames at 30 fps)
+        theme_check_counter += 1
+        if theme_check_counter >= 60:
+            theme_check_counter = 0
+            if reload_theme():
+                bg_grad = rebuild_bg()
+                cached_theme_name = _active_theme_name
+                print(f"[ts] theme reloaded: {_active_theme_name}", flush=True)
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+            elif event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+                running = False
+
+        with state.lock:
+            spec_now      = state.spectrum.copy()
+            peaks_now     = state.peaks.copy()
+            np_now        = dict(state.now)
+            bass_now      = state.bass
+            last_audio_t  = state.last_audio_t
+
+        # Idle = MPD is not actively playing.
+        # Fallback: if MPD says playing but we haven't seen audio in 6 s
+        # (e.g. buffering, dead stream), go idle anyway.
+        idle = (not np_now["playing"]) or (time.time() - last_audio_t) > 6.0
+
+        # ── Background ───────────────────────────────────────────────────────
+        screen.blit(bg_grad, (0, 0))
+
+        if idle:
+            draw_idle(frame_count)
+            frame_count += 1
+            pygame.display.flip()
+            clock.tick(TARGET_FPS)
+            continue
+
+        # Per-frame theme colour fetch
+        accent   = _theme["accent"]
+        accent_2 = _theme["accent_2"]
+        ivory    = _theme["ivory"]
+        dim      = _theme["dim"]
+        faint    = _theme["faint"]
+        spec_top = _theme["spec_top"]
+        spec_mid = _theme["spec_mid"]
+        spec_bot = _theme["spec_bot"]
+
+        # Bass-reactive vignette glow at the bottom
+        if bass_now > 0.05:
+            glow_h = int(80 * bass_now)
+            glow = pygame.Surface((WIDTH, glow_h), pygame.SRCALPHA)
+            for y in range(glow_h):
+                a = int(60 * bass_now * (1 - y / glow_h))
+                pygame.draw.line(glow, (*accent, a), (0, y), (WIDTH, y))
+            screen.blit(glow, (0, HEIGHT - glow_h))
+
+        # ── Top now-playing strip (translucent dark band) ────────────────────
+        np_strip = pygame.Surface((WIDTH, NP_HEIGHT), pygame.SRCALPHA)
+        np_strip.fill((0, 0, 0, 150))
+        pygame.draw.line(np_strip, (*accent, 180), (0, NP_HEIGHT - 1), (WIDTH, NP_HEIGHT - 1), 1)
+        screen.blit(np_strip, (0, 0))
+
+        # Brand mark (top-left)
+        brand_surf = f_brand.render(brand.get("sw_name", "xAMP"), True, accent)
+        screen.blit(brand_surf, (18, 8))
+        sub_surf = f_badge.render(brand.get("sw_subtitle", ""), True, accent_2)
+        screen.blit(sub_surf, (18 + brand_surf.get_width() + 8, 14))
+
+        # Format badge (top-right)
+        info = parse_format(np_now["format"])
+        if info:
+            khz, bits = info
+            badge_text  = f"{bits}-BIT · {khz} kHz"
+            badge_color = HIRES_GOLD if (bits >= 24 or khz >= 88) else accent_2
+        elif np_now["playing"]:
+            badge_text, badge_color = "STREAMING", accent_2
+        else:
+            badge_text, badge_color = "IDLE", faint
+
+        bs = f_badge.render(badge_text, True, badge_color)
+        bw, bh = bs.get_width() + 16, bs.get_height() + 6
+        bx, by = WIDTH - bw - 14, 10
+        pygame.draw.rect(screen, (0, 0, 0), (bx, by, bw, bh), border_radius=12)
+        pygame.draw.rect(screen, badge_color, (bx, by, bw, bh), width=1, border_radius=12)
+        screen.blit(bs, (bx + 8, by + 3))
+
+        # Track text
+        title  = np_now["title"]  or "— Idle —"
+        artist = np_now["artist"] or ""
+        album  = np_now["album"]  or ""
+
+        ttl_x   = 18
+        ttl_max = WIDTH - 36
+
+        title_surf = f_title.render(truncate(title, f_title, ttl_max), True, ivory)
+        screen.blit(title_surf, (ttl_x, 34))
+
+        meta_text = " · ".join(x for x in (artist, album) if x)
+        if meta_text:
+            meta_surf = f_meta.render(truncate(meta_text, f_meta, ttl_max), True, accent_2)
+            screen.blit(meta_surf, (ttl_x, 64))
+        elif np_now["playing"]:
+            stream_surf = f_meta.render("Streaming", True, dim)
+            screen.blit(stream_surf, (ttl_x, 64))
+
+        # ── Spectrum (HERO) ──────────────────────────────────────────────────
+        for i, v in enumerate(spec_now):
+            if v <= 0.02:
+                continue
+            h_main   = int(v * SPEC_MAIN_H)
+            h_mirror = int(v * SPEC_MIRROR_H * 0.6)
+            x = bar_xs[i]
+            y_top = SPEC_BASELINE - h_main
+            cap_h = max(2, int(h_main * 0.18))
+            pygame.draw.rect(screen, spec_bot, (x, y_top + cap_h, bar_w, h_main - cap_h))
+            pygame.draw.rect(screen, spec_top, (x, y_top, bar_w, cap_h))
+            pygame.draw.rect(screen, spec_mid, (x, y_top, bar_w, h_main), 1)
+
+            # Mirror reflection
+            mirror_y = SPEC_BASELINE + 4
+            mirror_surf = pygame.Surface((bar_w, h_mirror), pygame.SRCALPHA)
+            for k in range(h_mirror):
+                alpha = int(140 * (1 - k / max(1, h_mirror)))
+                pygame.draw.line(mirror_surf, (*spec_mid, alpha), (0, k), (bar_w, k))
+            screen.blit(mirror_surf, (x, mirror_y))
+
+        # Peak caps
+        for i, p in enumerate(peaks_now):
+            if p <= 0.02:
+                continue
+            x = bar_xs[i]
+            y = SPEC_BASELINE - int(p * SPEC_MAIN_H)
+            pygame.draw.rect(screen, ivory, (x, y, bar_w, 2))
+
+        # Mirror divider line (subtle, derived from bg_mid)
+        bg_mid = _theme["bg_mid"]
+        divider_color = tuple(min(255, c + 30) for c in bg_mid)
+        pygame.draw.line(screen, divider_color, (0, SPEC_BASELINE + 1), (WIDTH, SPEC_BASELINE + 1), 1)
+
+        frame_count += 1
+        pygame.display.flip()
+        clock.tick(TARGET_FPS)
+
+    pygame.quit()
+
+
+if __name__ == "__main__":
+    main()

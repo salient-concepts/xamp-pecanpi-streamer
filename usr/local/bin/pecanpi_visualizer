@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""
+PecanPi Streamer — Direct Framebuffer Audio Visualizer
+
+Reads PCM samples from MPD's FIFO output, computes FFT, renders animated
+gradient bars + bass-reactive background + branding text directly to
+/dev/fb0 (RGB565). No X, no Wayland, no GPU stack — pure mmap.
+
+Target: Raspberry Pi 3B, 800x480 DSI panel, ~30 FPS.
+"""
+
+import os
+import sys
+import time
+import errno
+import mmap
+import threading
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+try:
+    from mpd import MPDClient
+    HAVE_MPD = True
+except ImportError:
+    HAVE_MPD = False
+
+# ─── Configuration ────────────────────────────────────────────────────────────
+FB_DEVICE      = "/dev/fb0"
+FIFO_PATH      = "/tmp/mpd.fifo"
+WIDTH, HEIGHT  = 800, 480
+SAMPLE_RATE    = 44100
+CHANNELS       = 2
+FFT_SIZE       = 2048
+NUM_BARS       = 56
+TARGET_FPS     = 30
+MPD_HOST       = "127.0.0.1"
+MPD_PORT       = 6600
+
+# Logarithmic frequency band edges, 50 Hz → 16 kHz
+BAND_EDGES = np.logspace(np.log10(50), np.log10(16000), NUM_BARS + 1)
+
+# Pink-noise tilt: compensate for music's natural ~3 dB/octave high-frequency
+# rolloff so bars dance evenly across the screen instead of being bass-heavy.
+# Each bar gets multiplied by sqrt(center_freq / reference_freq).
+_BAND_CENTERS = np.sqrt(BAND_EDGES[:-1] * BAND_EDGES[1:])
+PINK_TILT = np.sqrt(_BAND_CENTERS / 200.0).astype(np.float32)
+
+# ─── Now-playing thread ───────────────────────────────────────────────────────
+class NowPlaying:
+    def __init__(self):
+        self.title  = ""
+        self.artist = ""
+        self.state  = "stop"
+        self._lock  = threading.Lock()
+        self._stop  = False
+
+    def start(self):
+        if not HAVE_MPD:
+            return
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while not self._stop:
+            try:
+                c = MPDClient()
+                c.timeout = 3
+                c.connect(MPD_HOST, MPD_PORT)
+                while not self._stop:
+                    status = c.status()
+                    song   = c.currentsong()
+                    with self._lock:
+                        self.state  = status.get("state", "stop")
+                        self.title  = song.get("title", song.get("name", ""))[:60]
+                        self.artist = song.get("artist", "")[:60]
+                    time.sleep(2)
+            except Exception:
+                with self._lock:
+                    self.state = "stop"
+                time.sleep(3)
+
+    def get(self):
+        with self._lock:
+            return self.state, self.title, self.artist
+
+
+# ─── RGB888 → RGB565 conversion ───────────────────────────────────────────────
+def to_rgb565(arr):
+    """arr: (H,W,3) uint8 → (H,W) uint16 RGB565"""
+    r = (arr[:, :, 0].astype(np.uint16) >> 3) & 0x1F
+    g = (arr[:, :, 1].astype(np.uint16) >> 2) & 0x3F
+    b = (arr[:, :, 2].astype(np.uint16) >> 3) & 0x1F
+    return ((r << 11) | (g << 5) | b).astype("<u2")
+
+
+# ─── Pre-render static branding once at startup ───────────────────────────────
+def render_branding():
+    img = Image.new("RGB", (WIDTH, 95), (0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    try:
+        font_big   = ImageFont.truetype(
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 32)
+        font_med   = ImageFont.truetype(
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 14)
+        font_small = ImageFont.truetype(
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 12)
+    except OSError:
+        font_big = font_med = font_small = ImageFont.load_default()
+
+    draw.text((24, 16), "PecanPi", font=font_big, fill=(240, 200, 80))
+    draw.text((178, 26), "STREAMER", font=font_big, fill=(220, 220, 220))
+    draw.text((24, 56), "Dual Burr-Brown PCM1794A  •  130 dB SNR  •  24-bit",
+              font=font_med, fill=(140, 140, 150))
+    draw.text((24, 74), "Orchard Audio  •  high-end I²S DAC",
+              font=font_small, fill=(100, 100, 110))
+    return np.array(img, dtype=np.uint8)
+
+
+def render_track_strip(state, title, artist):
+    img = Image.new("RGB", (WIDTH, 36), (0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    try:
+        font_t = ImageFont.truetype(
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 14)
+        font_a = ImageFont.truetype(
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 12)
+    except OSError:
+        font_t = font_a = ImageFont.load_default()
+    if state == "play" and (title or artist):
+        draw.text((24, 4),  title  or "—", font=font_t, fill=(220, 220, 220))
+        draw.text((24, 20), artist or "",  font=font_a, fill=(140, 140, 150))
+    else:
+        draw.text((24, 10),
+                  "AirPlay  •  Bluetooth  •  Web Radio  •  6600/MPD",
+                  font=font_a, fill=(90, 90, 100))
+    return np.array(img, dtype=np.uint8)
+
+
+# ─── Bar gradient lookup table (level 0..1 → RGB) ─────────────────────────────
+def build_gradient(steps=256):
+    grad = np.zeros((steps, 3), dtype=np.uint8)
+    for i in range(steps):
+        t = i / (steps - 1)
+        if t < 0.55:
+            # cyan → green
+            u = t / 0.55
+            grad[i] = (0, int(255 * (0.4 + 0.6 * u)), int(255 * (1 - u) * 0.6))
+        elif t < 0.85:
+            # green → yellow
+            u = (t - 0.55) / 0.30
+            grad[i] = (int(255 * u), 255, 0)
+        else:
+            # yellow → red
+            u = (t - 0.85) / 0.15
+            grad[i] = (255, int(255 * (1 - u)), 0)
+    return grad
+
+
+# ─── Main loop ────────────────────────────────────────────────────────────────
+def main():
+    # Open framebuffer
+    fb = open(FB_DEVICE, "r+b")
+    fb_mm = mmap.mmap(fb.fileno(), WIDTH * HEIGHT * 2)
+
+    # Open FIFO non-blocking (so we don't hang when MPD is idle)
+    fifo_fd = os.open(FIFO_PATH, os.O_RDONLY | os.O_NONBLOCK)
+
+    # Pre-render static branding (top 95 px)
+    branding = render_branding()              # (95, 800, 3)
+    BAR_TOP    = 100
+    BAR_BOTTOM = HEIGHT - 44                  # leave 44 px for track strip
+    BAR_HEIGHT = BAR_BOTTOM - BAR_TOP
+
+    gradient = build_gradient(BAR_HEIGHT)     # vertical gradient lookup
+
+    # Layout: 56 bars across 800 px with 4 px gap, 24 px L/R margin
+    margin   = 24
+    avail    = WIDTH - 2 * margin
+    bar_w    = avail // NUM_BARS
+    gap      = 3
+    bar_xs   = [margin + i * bar_w for i in range(NUM_BARS)]
+
+    smooth_levels = np.zeros(NUM_BARS, dtype=np.float32)
+    bass_glow     = 0.0
+    pcm_buf       = bytearray()
+
+    nowplaying = NowPlaying()
+    nowplaying.start()
+
+    # Frame canvas (uint8 RGB)
+    canvas = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
+
+    target_dt = 1.0 / TARGET_FPS
+    next_frame = time.time()
+    track_strip_cache = (None, None, None)
+    track_strip_img = None
+
+    while True:
+        loop_start = time.time()
+
+        # ── Drain FIFO ───────────────────────────────────────────────────────
+        try:
+            while True:
+                chunk = os.read(fifo_fd, 16384)
+                if not chunk:
+                    break
+                pcm_buf += chunk
+                if len(pcm_buf) > 32768:   # cap buffer to ~180 ms
+                    pcm_buf = pcm_buf[-32768:]
+        except BlockingIOError:
+            pass
+        except OSError as e:
+            if e.errno != errno.EAGAIN:
+                raise
+
+        # ── FFT on most recent FFT_SIZE samples (mono mix) ───────────────────
+        bytes_needed = FFT_SIZE * CHANNELS * 2
+        if len(pcm_buf) >= bytes_needed:
+            tail = bytes(pcm_buf[-bytes_needed:])
+            samples = np.frombuffer(tail, dtype=np.int16).astype(np.float32)
+            samples = samples.reshape(-1, 2).mean(axis=1) / 32768.0
+            window  = np.hanning(len(samples))
+            spectrum = np.abs(np.fft.rfft(samples * window))
+            freqs    = np.fft.rfftfreq(len(samples), 1.0 / SAMPLE_RATE)
+
+            levels = np.zeros(NUM_BARS, dtype=np.float32)
+            for i in range(NUM_BARS):
+                lo, hi = BAND_EDGES[i], BAND_EDGES[i + 1]
+                mask = (freqs >= lo) & (freqs < hi)
+                if mask.any():
+                    levels[i] = spectrum[mask].mean()
+
+            # Apply pink-noise tilt for visually balanced bars (consumer-style)
+            levels = levels * PINK_TILT
+            # Log compress + normalize
+            levels = np.log1p(levels * 80) / 6.5
+            levels = np.clip(levels, 0.0, 1.0)
+            bass_target = float(levels[:5].mean())
+        else:
+            levels = np.zeros(NUM_BARS, dtype=np.float32)
+            bass_target = 0.0
+
+        # ── Smoothing: fast attack, slow release ─────────────────────────────
+        rising = levels > smooth_levels
+        smooth_levels = np.where(
+            rising,
+            smooth_levels * 0.35 + levels * 0.65,
+            smooth_levels * 0.88 + levels * 0.12,
+        )
+        bass_glow = max(bass_glow * 0.85, bass_target)
+
+        # ── Render canvas ────────────────────────────────────────────────────
+        canvas.fill(0)
+
+        # Bass-reactive side glow
+        if bass_glow > 0.05:
+            glow_w = 60
+            for x in range(glow_w):
+                a = (glow_w - x) / glow_w * bass_glow
+                r = int(120 * a)
+                b = int(40 * a)
+                canvas[:, x] = (r, 0, b)
+                canvas[:, WIDTH - 1 - x] = (r, 0, b)
+
+        # Branding (top)
+        canvas[0:95, :, :] = branding
+
+        # Bars
+        for i, lv in enumerate(smooth_levels):
+            x = bar_xs[i]
+            x_end = x + bar_w - gap
+            h = int(lv * BAR_HEIGHT)
+            if h <= 0:
+                continue
+            y_top = BAR_BOTTOM - h
+            # Slice the gradient to bar height (top of bar = brightest)
+            slice_top = BAR_HEIGHT - h
+            canvas[y_top:BAR_BOTTOM, x:x_end] = gradient[slice_top:BAR_HEIGHT][:, None, :]
+            # Peak cap (white line)
+            canvas[y_top:y_top + 2, x:x_end] = (240, 240, 240)
+
+        # Track strip (refresh only when changed)
+        np_state = nowplaying.get()
+        if np_state != track_strip_cache:
+            track_strip_img = render_track_strip(*np_state)
+            track_strip_cache = np_state
+        canvas[HEIGHT - 36:HEIGHT, :, :] = track_strip_img
+
+        # ── Push to framebuffer ──────────────────────────────────────────────
+        fb_mm.seek(0)
+        fb_mm.write(to_rgb565(canvas).tobytes())
+
+        # Frame pacing
+        next_frame += target_dt
+        sleep = next_frame - time.time()
+        if sleep > 0:
+            time.sleep(sleep)
+        else:
+            next_frame = time.time()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)

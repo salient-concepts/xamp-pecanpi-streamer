@@ -1,0 +1,27 @@
+[Unit]
+Description=xAMP Audio Streamer Touchscreen UI (pygame)
+After=mpd.service network.target
+Wants=mpd.service
+Conflicts=getty@tty1.service streamer-kiosk.service
+
+[Service]
+Type=simple
+User=pi
+Group=video
+SupplementaryGroups=render input audio tty
+Environment=HOME=/home/pi
+Environment=SDL_VIDEODRIVER=kmsdrm
+Environment=SDL_AUDIODRIVER=dummy
+Environment=SDL_MOUSE_TOUCH_EVENTS=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /usr/local/bin/streamer-touchscreen
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+TTYPath=/dev/tty1
+TTYReset=no
+TTYVHangup=no
+
+[Install]
+WantedBy=multi-user.target
