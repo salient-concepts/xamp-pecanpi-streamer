@@ -19,6 +19,14 @@ The xAMP software family also targets two ongoing product lines:
 
 ---
 
+## Restorable SD card image
+
+The as-shipped image is published on the
+[Releases page](https://github.com/salient-concepts/xamp-pecanpi-streamer/releases/latest).
+See the release notes for flash instructions and SHA-256 verification.
+
+---
+
 ## Hardware this build targets
 
 | Component | Detail |
