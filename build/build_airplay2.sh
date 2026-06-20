@@ -17,12 +17,15 @@ cd "$BUILD_DIR"
 log() { echo "[$(date +%H:%M:%S)] $*" >&2; }
 
 # ── 1. Build dependencies ────────────────────────────────────────────────────
+log "Refreshing apt cache (stale metadata 404s on point-release debs)"
+sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+
 log "Installing build dependencies"
 sudo DEBIAN_FRONTEND=noninteractive apt install -y --no-install-recommends \
     build-essential git autoconf automake libtool pkg-config xxd \
     libpopt-dev libconfig-dev libasound2-dev \
     libavahi-client-dev libssl-dev libsoxr-dev \
-    libplist-dev libsodium-dev libgcrypt-dev \
+    libplist-dev libplist-utils libsodium-dev libgcrypt-dev \
     libavutil-dev libavcodec-dev libavformat-dev \
     uuid-dev libdaemon-dev
 
@@ -81,7 +84,7 @@ sudo systemctl daemon-reload
 # Verify the new binary has AirPlay 2 support
 log "Verifying AirPlay 2 support in installed binary"
 /usr/local/bin/shairport-sync -V | tee /tmp/sps_version.txt
-if grep -q "AirPlay-2" /tmp/sps_version.txt; then
+if grep -qE "AirPlay-?2" /tmp/sps_version.txt; then
     log "✓ AirPlay 2 support confirmed"
 else
     echo "ERROR: AirPlay 2 not in build features" >&2
